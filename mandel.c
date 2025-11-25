@@ -11,14 +11,29 @@
 #include <unistd.h>
 #include <math.h>
 #include <sys/wait.h>
+#include <pthread.h>
 #include "jpegrw.h"
 
 // local routines
 static int iteration_to_color( int i, int max );
 static int iterations_at_point( double x, double y, int max );
 static void compute_image( imgRawImage *img, double xmin, double xmax,
-							double ymin, double ymax, int max );
+							double ymin, double ymax, int max, int threads);
+static void* thread_compute_rows(void* args);
 static void show_help();
+
+
+// Struct to hold parameters passed to each thread function
+typedef struct thread_args {
+	imgRawImage* img;
+	double xmin;
+	double xmax;
+	double ymin;
+	double ymax;
+	int max;
+	int start_row; // The starting row for this thread
+	int end_row;   // The row after the last row for this thread
+} thread_args_t;
 
 
 int main( int argc, char *argv[] )
@@ -36,11 +51,12 @@ int main( int argc, char *argv[] )
 	int    image_height = 1000;
 	int    max = 1000;
     int children = 1;
+	int threads = 1;
 
 	// For each command line argument given,
 	// override the appropriate configuration value.
 
-	while((c = getopt(argc,argv,"x:y:s:W:H:m:o:p:h"))!=-1) {
+	while((c = getopt(argc,argv,"x:y:s:W:H:m:o:p:t:h"))!=-1) {
 		switch(c) 
 		{
 			case 'x':
@@ -67,7 +83,19 @@ int main( int argc, char *argv[] )
 				break;
             case 'p':
                 children = atoi(optarg);
-                break;    
+                break;
+			case 't':
+				threads = atoi(optarg);
+				if (threads > 20){
+					printf("Can only support a maximum of 20 threads\nSetting thread count to 20\n");
+					threads = 20;
+				}
+
+				if(threads < 1){
+					printf("Can only support a minimum of 1 thread\nSetting thread count to 1\n");
+					threads = 1;
+				}
+				break;
 		}
 	}
     double scaler = xscale / 50;
@@ -106,7 +134,7 @@ int main( int argc, char *argv[] )
 				setImageCOLOR(img,0);
 
 				// Compute the Mandelbrot image
-				compute_image(img,xcenter-xscale/2,xcenter+xscale/2,ycenter-yscale/2,ycenter+yscale/2,max);
+				compute_image(img,xcenter-xscale/2,xcenter+xscale/2,ycenter-yscale/2,ycenter+yscale/2,max,threads);
 
 				// Save the image in the stated file.
 				storeJpegImageFile(img,child_out);
@@ -120,15 +148,52 @@ int main( int argc, char *argv[] )
 
         }
 
-    }
+		wait(NULL);
 
-    wait(NULL);
+    }
 
 	return 0;
 
 }
 
+//Function to be executed by threads
+static void* thread_compute_rows(void* args) {
+	thread_args_t* t_args = (thread_args_t*) args;
 
+	imgRawImage* img = t_args->img;
+	double xmin = t_args->xmin;
+	double xmax = t_args->xmax;
+	double ymin = t_args->ymin;
+	double ymax = t_args->ymax;
+	int max = t_args->max;
+	int start_row = t_args->start_row;
+	int end_row = t_args->end_row;
+
+	int width = img->width;
+	int height = img->height;
+	
+	// For every pixel in the assigned rows...
+	for(int j = start_row; j < end_row; j++) {
+
+		for(int i = 0; i < width; i++) {
+
+			// Determine the point in x,y space for that pixel.
+			double x = xmin + i*(xmax-xmin)/width;
+			double y = ymin + j*(ymax-ymin)/height;
+
+			// Compute the iterations at that point.
+			int iters = iterations_at_point(x,y,max);
+
+			// Set the pixel in the bitmap.
+			setPixelCOLOR(img,i,j,iteration_to_color(iters,max));
+		}
+	}
+	
+	// Free the argument struct allocated in compute_image
+	free(t_args);
+
+	return NULL;
+}
 
 
 /*
@@ -163,30 +228,71 @@ Compute an entire Mandelbrot image, writing each point to the given bitmap.
 Scale the image to the range (xmin-xmax,ymin-ymax), limiting iterations to "max"
 */
 
-void compute_image(imgRawImage* img, double xmin, double xmax, double ymin, double ymax, int max )
-{
-	int i,j;
+void compute_image(imgRawImage* img, double xmin, double xmax, double ymin, double ymax, int max, int threads){
 
-	int width = img->width;
 	int height = img->height;
+	
+	// If only 1 thread is requested, run sequentially
+	if (threads == 1) {
 
-	// For every pixel in the image...
+		for(int j=0;j<height;j++) {
 
-	for(j=0;j<height;j++) {
+			for(int i=0;i<img->width;i++) {
 
-		for(i=0;i<width;i++) {
+				// Determine the point in x,y space for that pixel.
+				double x = xmin + i*(xmax-xmin)/img->width;
+				double y = ymin + j*(ymax-ymin)/height;
 
-			// Determine the point in x,y space for that pixel.
-			double x = xmin + i*(xmax-xmin)/width;
-			double y = ymin + j*(ymax-ymin)/height;
+				// Compute the iterations at that point.
+				int iters = iterations_at_point(x,y,max);
 
-			// Compute the iterations at that point.
-			int iters = iterations_at_point(x,y,max);
+				// Set the pixel in the bitmap.
+				setPixelCOLOR(img,i,j,iteration_to_color(iters,max));
+			}
+		}
 
-			// Set the pixel in the bitmap.
-			setPixelCOLOR(img,i,j,iteration_to_color(iters,max));
+		return;
+	}
+
+	// Calculate the number of rows each thread will handle and distribute any that remain
+	int rows_per_thread = height / threads;
+	int extra_rows = height % threads;
+	
+	pthread_t* tids = (pthread_t*) malloc(sizeof(pthread_t) * threads);
+	
+	int current_row = 0;
+
+	for(int k = 0; k < threads; k++) {
+		
+		int work_rows = rows_per_thread + (k < extra_rows ? 1 : 0);
+		
+		// Set up the argument struct for the current thread
+		thread_args_t* t_args = (thread_args_t*) malloc(sizeof(thread_args_t));
+		
+		t_args->img = img;
+		t_args->xmin = xmin;
+		t_args->xmax = xmax;
+		t_args->ymin = ymin;
+		t_args->ymax = ymax;
+		t_args->max = max;
+		
+		t_args->start_row = current_row;
+		t_args->end_row = current_row + work_rows;
+		
+		current_row += work_rows;
+
+		// Create the thread and start execution
+		if (pthread_create(&tids[k], NULL, thread_compute_rows, t_args) != 0) {
+			perror("Thread creation failed");
 		}
 	}
+	
+	// Wait for all worker threads to complete
+	for(int k = 0; k < threads; k++) {
+		pthread_join(tids[k], NULL);
+	}
+	
+	free(tids);
 }
 
 
@@ -233,6 +339,8 @@ void show_help()
 	printf("-W <pixels> Width of the image in pixels. (default=1000)\n");
 	printf("-H <pixels> Height of the image in pixels. (default=1000)\n");
 	printf("-o <file>   Set output file. (default=mandel.bmp)\n");
+	printf("-p <processes> Number of child processes to make the images\n");
+	printf("-t <threads> Number of threads being used to make the images");
 	printf("-h          Show this help text.\n");
 	printf("\nSome examples are:\n");
 	printf("mandel -x -0.5 -y -0.5 -s 0.2\n");
